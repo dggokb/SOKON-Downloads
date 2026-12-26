@@ -1,0 +1,173 @@
+name: Build Game Luta APK
+
+# O build do APK do jogo (dggokb/Game-luta-gpt, privado) roda aqui desde 26/12: o repositório é público
+# e o Actions não gasta minutos (no privado, a cota do mês acabou). Faz o mesmo do build-apk.yml de lá:
+# baixa o código do jogo, gera a arte em ASTC (com o cache em partes na release "cache-astc" daqui),
+# sobe os pacotes de arte, o APK e o manifesto na release "arte-android" daqui; o jogo se atualiza ao abrir.
+#
+# Pedir um build: um commit nesta branch mudando o pedido.json ({"ref": "<branch do jogo>"}).
+# O resultado fica em build-status.json, na release "build-status".
+#
+# Segredo GAME_REPO_TOKEN (ou SOKON_RELEASE_TOKEN): chave com leitura do Game-luta-gpt.
+on:
+  push:
+    branches: [build-apk]
+    paths: [pedido.json]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    name: APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      GAME_TOKEN: ${{ secrets.GAME_REPO_TOKEN || secrets.SOKON_RELEASE_TOKEN }}
+      DOWNLOADS_TOKEN: ${{ github.token }}
+      DOWNLOADS_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      ARTE_BAIXADA: '1'
+    defaults:
+      run:
+        working-directory: jogo
+    steps:
+      - name: Pedido
+        id: pedido
+        working-directory: .
+        run: |
+          git clone -q --depth 1 --branch "$GITHUB_REF_NAME" --filter=blob:none \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" pedido
+          ref=$(python3 -c 'import json; print(json.load(open("pedido/pedido.json")).get("ref", "game-luta-sprite-fable"))')
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          rm -rf pedido
+          mkdir -p jogo
+          echo "Branch do jogo: $ref"
+      - name: Liberar disco do runner
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost \
+            /usr/local/lib/node_modules /usr/share/swift /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h / | tail -1
+      - name: Checkout do jogo (só o que o APK usa)
+        id: checkout
+        uses: actions/checkout@v4
+        with:
+          repository: dggokb/Game-luta-gpt
+          ref: ${{ steps.pedido.outputs.ref }}
+          token: ${{ env.GAME_TOKEN }}
+          path: jogo
+          filter: blob:none
+          sparse-checkout: |
+            android
+            tools
+            art/concepts
+            .github
+      - name: Commit e versão do APK
+        id: versao
+        run: |
+          echo "COMMIT_JOGO=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "VERSAO_APK=$(bash .github/scripts/versao-apk.sh)" >> "$GITHUB_ENV"
+      - name: Java 17
+        id: java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Android SDK
+        id: sdk
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+      - name: Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Install Android platform
+        id: plataforma
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - name: Install sprite pipeline dependency
+        id: pip
+        run: python3 -m pip install --disable-pip-version-check -r tools/sprites/requirements.txt
+      - name: Cache do build (release cache-astc)
+        id: cache_baixar
+        env:
+          CACHE_REPO: ${{ github.repository }}
+          CACHE_ANTIGO_REPO: dggokb/Game-luta-gpt
+          CACHE_ANTIGO_TOKEN: ${{ env.GAME_TOKEN }}
+        run: bash .github/scripts/cache-astc.sh baixar
+      - name: Folhas em ASTC
+        id: astc
+        run: |
+          python3 -m pip install --disable-pip-version-check astc-encoder-py==0.1.12 numpy
+          python3 tools/sprites/folhas_astc.py
+      - name: WebP das folhas com ASTC pela metade (só no APK)
+        id: metade
+        run: python3 tools/sprites/webp_reduzida_apk.py
+      - name: Guardar o cache (só as partes que mudaram)
+        id: cache_subir
+        env:
+          CACHE_REPO: ${{ github.repository }}
+        run: bash .github/scripts/cache-astc.sh subir
+      - name: Calibração do P01 (antes dos pacotes)
+        id: calibracao
+        working-directory: jogo/android
+        run: gradle generateP01Calibration --stacktrace
+      - name: Pacotes de arte (saem do APK)
+        id: pacotes
+        run: python3 tools/downloads/empacotar_arte.py --saida "$RUNNER_TEMP/pacotes" --mover
+      - name: Build debug APK (sem testes)
+        id: gradle
+        working-directory: jogo/android
+        run: |
+          gradle assembleDebug -x verifySpritePacks -x generateP01Calibration -ParteBaixada=true \
+            -PversaoCodigo="$VERSAO_APK" --stacktrace
+      - name: Nome do APK
+        id: nome_apk
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/GameLutaGPT.apk"
+          ls -la "$RUNNER_TEMP/GameLutaGPT.apk"
+      - name: Pacotes, APK e manifesto na release de downloads
+        id: publicar
+        run: bash .github/scripts/downloads.sh "$RUNNER_TEMP/pacotes" "$RUNNER_TEMP/GameLutaGPT.apk" "$VERSAO_APK"
+      # A release "build-<branch>" do jogo também recebe o APK, se a chave puder escrever lá.
+      - name: APK na release da branch do jogo
+        id: release_jogo
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ env.GAME_TOKEN }}
+          REF: ${{ steps.pedido.outputs.ref }}
+        run: gh release upload "build-${REF//\//-}" "$RUNNER_TEMP/GameLutaGPT.apk" -R dggokb/Game-luta-gpt --clobber
+      - name: Resultado em build-status.json
+        if: always()
+        working-directory: .
+        env:
+          PASSOS: ${{ toJSON(steps) }}
+          RESULTADO: ${{ job.status }}
+          REF: ${{ steps.pedido.outputs.ref }}
+        run: |
+          python3 - <<'PY'
+          import json, os, datetime
+          passos = json.loads(os.environ['PASSOS'])
+          status = {
+              'resultado': os.environ['RESULTADO'],
+              'ref': os.environ.get('REF', ''),
+              'commit_jogo': os.environ.get('COMMIT_JOGO', ''),
+              'versao': os.environ.get('VERSAO_APK', ''),
+              'pedido': os.environ['GITHUB_SHA'],
+              'execucao': os.environ['GITHUB_RUN_ID'],
+              'fim': datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
+              'falhou': [k for k, v in passos.items() if v.get('outcome') == 'failure'],
+          }
+          json.dump(status, open('build-status.json', 'w'), indent=1)
+          print(json.dumps(status, indent=1))
+          PY
+          gh release view build-status -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create build-status -R "$GITHUB_REPOSITORY" --prerelease --title "Resultado do último build" \
+              --notes "build-status.json: o resultado do último build do APK." || true
+          gh release upload build-status build-status.json -R "$GITHUB_REPOSITORY" --clobber
