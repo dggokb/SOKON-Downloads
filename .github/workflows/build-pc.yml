@@ -1,0 +1,160 @@
+name: Build Game Luta PC (Windows)
+
+# A versão de Windows do jogo (dggokb/Game-luta-gpt, privado), feita aqui como o APK: o repositório é
+# público e o Actions não gasta minutos. Pedir um build: um commit nesta branch mudando o pedido-pc.json.
+# Sai na release "build-pc", em duas partes (cada arquivo de release tem que ter menos de 2 GB), e o
+# resultado em build-status-pc.json, na release "build-status". A release oficial "pc-latest" não é tocada.
+#
+# Este registro é público: a saída do Gradle vai para um arquivo e só aparecem as linhas de resultado.
+# Segredo GAME_REPO_TOKEN (ou SOKON_RELEASE_TOKEN): chave com leitura do Game-luta-gpt.
+on:
+  push:
+    branches: [build-pc]
+    paths: [pedido-pc.json]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-pc
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # Sem SDK Android o settings.gradle deixa o :app de fora (o PC não precisa dele).
+      ANDROID_HOME: ''
+      ANDROID_SDK_ROOT: ''
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Pedido
+        id: pedido
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          gh api "repos/$GITHUB_REPOSITORY/contents/pedido-pc.json?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw' > pedido-pc.json
+          echo "ref=$(python -c 'import json; print(json.load(open("pedido-pc.json", encoding="utf-8"))["ref"])')" >> "$GITHUB_OUTPUT"
+          df -h
+      - name: Checkout do jogo (só o que o PC usa)
+        id: checkout
+        uses: actions/checkout@v4
+        with:
+          repository: dggokb/Game-luta-gpt
+          ref: ${{ steps.pedido.outputs.ref }}
+          token: ${{ secrets.GAME_REPO_TOKEN || secrets.SOKON_RELEASE_TOKEN }}
+          persist-credentials: false
+          path: jogo
+          filter: blob:none
+          sparse-checkout: |
+            android
+            tools
+            characters
+            art/concepts
+      - name: Commit do jogo
+        id: commit
+        run: echo "COMMIT_JOGO=$(git -C jogo rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Java 17
+        id: java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Gradle 8.7
+        id: gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Python
+        id: python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Pillow
+        id: pip
+        run: python -m pip install --disable-pip-version-check -r jogo/tools/sprites/requirements.txt
+      - name: O som abre no Windows (LeitorOggTest)
+        id: som
+        working-directory: jogo/android
+        run: |
+          # O Maven às vezes responde 429 (pedidos demais): tenta de novo.
+          for t in 1 2 3; do
+            if gradle :pc:test --tests '*LeitorOggTest' -Ppython=python > "$RUNNER_TEMP/som.log" 2>&1; then ok=1; break; fi
+            sleep $((t * 30))
+          done
+          grep -E '^BUILD|FAILED|^> |status code' "$RUNNER_TEMP/som.log" | grep -v '^> Task .*:[a-zA-Z]*$' | head -20 || true
+          [ "${ok:-}" = 1 ]
+      - name: Exportar em duas partes
+        id: exportar
+        working-directory: jogo/android
+        run: |
+          r=0; gradle :pc:exportarPcPartes -Ppython=python > "$RUNNER_TEMP/exportar.log" 2>&1 || r=$?
+          grep -E '^BUILD|FAILED|^> |No space' "$RUNNER_TEMP/exportar.log" | grep -v '^> Task .*:[a-zA-Z0-9]*$' | head -20 || true
+          [ $r = 0 ]
+          rm -rf pc/build/jpackage
+          ls -l pc/build/exportar
+          for z in pc/build/exportar/*.zip; do
+            [ "$(stat -c %s "$z")" -lt 2147483648 ] || { echo "::error::$z passou de 2 GB"; exit 1; }
+          done
+          df -h
+      # A prova: as duas partes extraídas na mesma pasta, como o jogador faz, e o jogo abrindo.
+      - name: Abrir o jogo extraído
+        id: abrir
+        shell: pwsh
+        run: |
+          $d = "$env:RUNNER_TEMP\jogar"; New-Item -ItemType Directory $d | Out-Null
+          Get-ChildItem jogo\android\pc\build\exportar\*.zip | ForEach-Object { & "$env:SystemRoot\System32\tar.exe" -xf $_.FullName -C $d; if ($LASTEXITCODE) { exit 1 } }
+          $p = Start-Process "$d\GameLutaGPT\GameLutaGPT.exe" -PassThru -RedirectStandardError jogo.log -RedirectStandardOutput jogo.out
+          Start-Sleep 80
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $i.Save("$PWD\pc-janela.png")
+          Get-Content jogo.log -Encoding utf8 | Select-Object -First 60
+          if ($p.HasExited) { Write-Output "::error::O jogo fechou sozinho (codigo $($p.ExitCode))"; exit 1 }
+          Stop-Process -Id $p.Id -Force
+      - name: Publicar na release build-pc
+        id: publicar
+        run: |
+          repo="$GITHUB_REPOSITORY"; tag=build-pc
+          notas="Versão de teste para Windows (jogo ${COMMIT_JOGO:0:12}, $(date -u '+%Y-%m-%d %H:%M UTC')). Baixe as DUAS partes e extraia as duas na mesma pasta; depois abra GameLutaGPT/GameLutaGPT.exe."
+          cd jogo/android/pc/build/exportar
+          sha256sum SOKON-windows-parte1.zip SOKON-windows-parte2.zip > SHA256SUMS.txt
+          gh release view "$tag" -R "$repo" >/dev/null 2>&1 || \
+            gh release create "$tag" -R "$repo" --target main --prerelease --title "SŌKON: BLOODLINES — PC (teste)" --notes "$notas"
+          for t in 1 2 3; do
+            if gh release upload "$tag" *.zip SHA256SUMS.txt -R "$repo" --clobber; then ok=1; break; fi
+            sleep $((t * 20))
+          done
+          [ "${ok:-}" = 1 ]
+          gh release edit "$tag" -R "$repo" --notes "$notas" >/dev/null
+      - name: Resultado em build-status-pc.json
+        if: always()
+        env:
+          PASSOS: ${{ toJSON(steps) }}
+          RESULTADO: ${{ job.status }}
+          REF: ${{ steps.pedido.outputs.ref }}
+        run: |
+          python - <<'PY'
+          import json, os, datetime
+          passos = json.loads(os.environ['PASSOS'])
+          status = {
+              'resultado': os.environ['RESULTADO'],
+              'ref': os.environ.get('REF', ''),
+              'commit_jogo': os.environ.get('COMMIT_JOGO', ''),
+              'pedido': os.environ['GITHUB_SHA'],
+              'execucao': os.environ['GITHUB_RUN_ID'],
+              'fim': datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
+              'falhou': [k for k, v in passos.items() if v.get('outcome') == 'failure'],
+          }
+          json.dump(status, open('build-status-pc.json', 'w'), indent=1)
+          print(json.dumps(status, indent=1))
+          PY
+          arquivos=(build-status-pc.json); [ -f pc-janela.png ] && arquivos+=(pc-janela.png)
+          gh release upload build-status "${arquivos[@]}" -R "$GITHUB_REPOSITORY" --clobber
