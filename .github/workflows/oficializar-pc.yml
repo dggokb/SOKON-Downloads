@@ -1,0 +1,56 @@
+name: Trocar a versão oficial de Windows
+
+# Copia as duas partes de Windows da release de teste ("build-pc") para a oficial ("pc-latest").
+# Pedir: um commit nesta branch mudando o oficial-pc.json, só quando o dono mandar.
+# Sobe e confere as partes novas antes de apagar o zip antigo. Os zips de macOS e Linux não são tocados.
+on:
+  push:
+    branches: [build-pc]
+    paths: [oficial-pc.json]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: oficializar-pc
+  cancel-in-progress: false
+
+jobs:
+  trocar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Trocar
+        run: |
+          set -euo pipefail
+          partes=(SOKON-windows-parte1.zip SOKON-windows-parte2.zip)
+          mkdir novo && cd novo
+          gh release download build-pc -p 'SOKON-windows-parte*.zip' -p SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          sed 's/ \*/  /' SHA256SUMS.txt > novas.txt
+          # Os que ficam (macOS e Linux) mantêm a linha deles.
+          gh release download pc-latest -p SHA256SUMS.txt -O antigas.txt
+          { cat novas.txt; grep -v 'SOKON-windows' antigas.txt || true; } > SHA256SUMS.txt
+          for t in 1 2 3; do
+            if gh release upload pc-latest "${partes[@]}" --clobber; then ok=1; break; fi
+            sleep $((t * 20))
+          done
+          [ "${ok:-}" = 1 ]
+          # O que está na oficial tem que ser igual ao da de teste antes de apagar o antigo.
+          for p in "${partes[@]}"; do
+            la=$(gh api "repos/$GH_REPO/releases/tags/pc-latest" --jq ".assets[]|select(.name==\"$p\")|.digest")
+            [ "$la" = "sha256:$(sha256sum "$p" | cut -d' ' -f1)" ] || { echo "::error::$p não confere na oficial ($la)"; exit 1; }
+          done
+          gh release upload pc-latest SHA256SUMS.txt --clobber
+          if gh release view pc-latest --json assets -q '.assets[].name' | grep -qx SOKON-windows.zip; then
+            gh release delete-asset pc-latest SOKON-windows.zip -y
+          fi
+          gh release edit pc-latest --latest=false --notes "**Windows** (atualizado em $(date -u '+%Y-%m-%d')): baixe as DUAS partes, extraia as duas na mesma pasta e abra GameLutaGPT/GameLutaGPT.exe.
+
+          **macOS e Linux:** ainda a versão de 2026-12-07.
+
+          Confira os arquivos com SHA256SUMS.txt. Para Android, consulte a release mais recente."
+          gh release view pc-latest --json assets -q '.assets[]|[.name,.size]|@tsv'
