@@ -114,6 +114,11 @@ jobs:
         env:
           CACHE_REPO: ${{ github.repository }}
         run: bash .github/scripts/cache-astc.sh subir
+      # Só a cópia deste build: os originais do jogo e a versão de PC não mudam (docs/apk-arte-baixada.md).
+      - name: Arte mais leve do celular
+        id: arte_leve
+        run: |
+          if [ -f tools/sprites/arte_leve_apk.py ]; then python3 tools/sprites/arte_leve_apk.py; fi
       - name: Calibração do P01 (antes dos pacotes)
         id: calibracao
         working-directory: jogo/android
